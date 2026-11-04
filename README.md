@@ -1,6 +1,7 @@
 [![Snakemake](https://img.shields.io/badge/snakemake-≥7.24.0-brightgreen.svg)](https://snakemake.github.io)
 ![release](https://img.shields.io/github/v/release/sebastian-gregoricchio/STARna)
 [![license](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://sebastian-gregoricchio.github.io/STARna/LICENSE.md/LICENSE)
+[![DOI-Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.23166546.svg)](https://doi.org/10.5281/zenodo.23166546)
 [![forks](https://img.shields.io/github/forks/sebastian-gregoricchio/STARna?style=social)](https://github.com/sebastian-gregoricchio/STARna/fork)
 <!-- ![update](https://badges.pufler.dev/updated/sebastian-gregoricchio/STARna)
 ![visits](https://badges.pufler.dev/visits/sebastian-gregoricchio/STARna)
@@ -24,9 +25,9 @@ If you use this pipeline, please cite:
 <font size="-0.5">
 
 <div style="margin-left:2%; margin-right:2%; text-align: justify">
-No publication associated yet. "<i>STARna</i>: a Snakemake pipline for the mapping and read count of RNA-seq data using STAR. <br>
-<i>XYZ</i>, Volume X, Issue X, 2023, XYZ <br>
-DOI: <a href="https://doi.org/XYZ">XYZ</a>
+Sebastian Gregoricchio. sebastian-gregoricchio/STARna [Computer software].<br>
+<i>Zenodo</i>, 2026<br>
+DOI: <a href="https://doi.org/10.5281/zenodo.23166546">10.5281/zenodo.23166546</a>
 </div>
 </font>
 
