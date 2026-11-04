@@ -90,7 +90,8 @@ if not os.path.exists(os.path.join(config["genome_directory"], "transcriptInfo.t
             genome = ancient(genome_fasta),
             gtf = ancient(config["gtf"])
         output:
-            transcriptInfo = os.path.join(config["genome_directory"], "transcriptInfo.tab")
+            transcriptInfo = os.path.join(config["genome_directory"], "transcriptInfo.tab"),
+            geneInfo = os.path.join(config["genome_directory"], "geneInfo.tab")
         params:
             genome_dir = config["genome_directory"],
             overhang = config["sjdbOverhang"],
@@ -311,16 +312,61 @@ rule multiQC_bam:
 
 
 
+# gene annotation (symbol/biotype) from the STAR index --------------------------------------------
+rule gene_annotation_from_index:
+    input:
+        geneInfo = ancient(os.path.join(config["genome_directory"], "geneInfo.tab"))
+    output:
+        gene_annotation = os.path.join("04_gene_counts/gene_annotation.txt")
+    threads: 1
+    priority: 100
+    run:
+        shell("printf '\033[1;36mReading gene annotation from the STAR index...\\n\033[0m'")
+
+        import pandas as pd
+
+        # First line of geneInfo.tab is the number of genes, then: geneID <tab> geneName <tab> geneBiotype
+        with open(str(input.geneInfo)) as handle:
+            n_declared = int(handle.readline().strip().split("\t")[0])
+
+        annotation = pd.read_csv(str(input.geneInfo), sep="\t", skiprows=1, header=None,
+                                 dtype=str, na_filter=False)
+
+        if annotation.shape[1] < 2:
+            # geneInfo.tab written by STAR < 2.7.1a contains only the geneID column
+            annotation.columns = ["geneID"]
+            annotation["geneSymbol"] = annotation["geneID"]
+            annotation["geneBiotype"] = ""
+            os.system("printf '\033[1;33m\\n!!! geneInfo.tab has no gene name column (STAR index older than v2.7.1a): geneSymbol will duplicate geneID. Re-generate the index to get real symbols. !!!\\n\\n\033[0m'")
+        else:
+            annotation = annotation.iloc[:, :3]
+            annotation.columns = ["geneID", "geneSymbol", "geneBiotype"][:annotation.shape[1]]
+            if "geneBiotype" not in annotation.columns:
+                annotation["geneBiotype"] = ""
+
+        # STAR falls back to the geneID when gene_name is absent from the GTF; normalize empty values too
+        annotation.loc[annotation["geneSymbol"].isin(["", "-"]), "geneSymbol"] = annotation["geneID"]
+
+        if n_declared != annotation.shape[0]:
+            raise ValueError("geneInfo.tab declares %d genes but %d rows were read: the STAR index looks truncated." % (n_declared, annotation.shape[0]))
+
+        os.makedirs(os.path.dirname(str(output.gene_annotation)), exist_ok=True)
+        annotation.to_csv(str(output.gene_annotation), sep="\t", index=False)
+
+
 # merging gene counts -----------------------------------------------------------------------------
 rule merge_counts:
     input:
         count_table = expand(os.path.join("02_mapping/{sample}_ReadsPerGene.out.tab"), sample = SAMPLENAMES),
+        gene_annotation = os.path.join("04_gene_counts/gene_annotation.txt")
     output:
         merged_counts_unstranded = os.path.join("04_gene_counts/unstranded_merged_gene_counts.txt"),
         merged_counts_plus = os.path.join("04_gene_counts/strand.forward_merged_gene_counts.txt"),
         merged_counts_minus = os.path.join("04_gene_counts/strand.reverse_merged_gene_counts.txt")
     params:
-        colnames = ['geneID'] + list(SAMPLENAMES)
+        colnames = ['geneID'] + list(SAMPLENAMES),
+        add_gene_symbol = eval(str(config.get("add_gene_symbol", True))),
+        add_gene_biotype = eval(str(config.get("add_gene_biotype", True)))
     threads:
         workflow.cores
     priority: 100
@@ -334,7 +380,7 @@ rule merge_counts:
 
         # Read all files
         for i, f in enumerate(list(input.count_table), start=1):
-            df = pd.read_csv(f, sep="\t", skiprows=4, header=None)  # skip header rows, no headers
+            df = pd.read_csv(f, sep="\t", skiprows=4, header=None, dtype={0: str})  # skip header rows, no headers
             df.columns = ["geneID", "unstranded", "forward", "reverse"]           # assign headers
             dfs[f"df{i}"] = df
 
@@ -350,15 +396,37 @@ rule merge_counts:
                     merged = pd.merge(merged, sub, on="geneID", how="outer")
             return merged
 
+        # Gene annotation read from the STAR index (geneID / geneSymbol / geneBiotype)
+        annotation = pd.read_csv(str(input.gene_annotation), sep="\t", dtype=str, na_filter=False)
+
+        annotation_columns = (['geneSymbol'] if params.add_gene_symbol else []) + \
+                             (['geneBiotype'] if params.add_gene_biotype else [])
+
+        def add_annotation(df):
+            if not annotation_columns:
+                return df
+            count_columns = [c for c in df.columns if c != "geneID"]
+            out = pd.merge(df, annotation[["geneID"] + annotation_columns], on="geneID", how="left")
+            for c in annotation_columns:
+                out[c] = out[c].fillna("")
+            if "geneSymbol" in annotation_columns:
+                # genes absent from the annotation (should not happen with a matching index)
+                missing = out["geneSymbol"] == ""
+                out.loc[missing, "geneSymbol"] = out.loc[missing, "geneID"]
+            return out[["geneID"] + annotation_columns + count_columns]
+
         # Create the 3 merged tables
         merged_1_2 = merge_on_col(dfs, "unstranded")
         merged_1_2.columns = params.colnames
+        merged_1_2 = add_annotation(merged_1_2)
 
         merged_1_3 = merge_on_col(dfs, "forward")
         merged_1_3.columns = params.colnames
+        merged_1_3 = add_annotation(merged_1_3)
 
         merged_1_4 = merge_on_col(dfs, "reverse")
         merged_1_4.columns = params.colnames
+        merged_1_4 = add_annotation(merged_1_4)
 
         # Save results if needed
         merged_1_2.to_csv(str(output.merged_counts_unstranded), sep="\t", index=False)

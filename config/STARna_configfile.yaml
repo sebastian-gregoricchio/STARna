@@ -27,3 +27,8 @@ n_parallel_samples: 1
 readFilesCommand: 'zcat'
 star_extra_options: ''
 
+
+
+### 3. Gene counts annotation
+add_gene_symbol: True
+add_gene_biotype: True
