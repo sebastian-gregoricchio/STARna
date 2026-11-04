@@ -35,6 +35,12 @@ else:
     paired = False
 
 
+### Counts normalization
+STRANDEDNESS = ["unstranded", "strand.forward", "strand.reverse"]
+NORMALIZATIONS = (["TPM"] if eval(str(config.get("compute_TPM", True))) else []) + \
+                 (["FPKM"] if eval(str(config.get("compute_FPKM", False))) else [])
+
+
 
 # get the unique samples names and other variables
 if not (os.path.exists(config["fastq_directory"])):
@@ -73,7 +79,8 @@ rule AAA_initialization:
         multiqc_bam_report = os.path.join("03_quality_controls/multiQC_bam.html"),
         merged_counts_unstranded = os.path.join("04_gene_counts/unstranded_merged_gene_counts.txt"),
         merged_counts_plus = os.path.join("04_gene_counts/strand.forward_merged_gene_counts.txt"),
-        merged_counts_minus = os.path.join("04_gene_counts/strand.reverse_merged_gene_counts.txt")
+        merged_counts_minus = os.path.join("04_gene_counts/strand.reverse_merged_gene_counts.txt"),
+        normalized_counts = expand(os.path.join("04_gene_counts/{strandedness}_merged_gene_{normalization}.txt"), strandedness = STRANDEDNESS, normalization = NORMALIZATIONS)
     shell:
         """
         printf '\033[1;36mPipeline ended!\\n\033[0m'
@@ -493,6 +500,67 @@ rule merge_counts:
         merged_1_3.to_csv(str(output.merged_counts_plus), sep="\t", index=False)
         merged_1_4.to_csv(str(output.merged_counts_minus), sep="\t", index=False)
 
+
+
+# normalization of the gene counts (TPM/FPKM) ------------------------------------------------------
+if NORMALIZATIONS:
+    rule normalize_counts:
+        input:
+            merged_counts = expand(os.path.join("04_gene_counts/{strandedness}_merged_gene_counts.txt"), strandedness = STRANDEDNESS),
+            gene_annotation = os.path.join("04_gene_counts/gene_annotation.txt")
+        output:
+            normalized_counts = expand(os.path.join("04_gene_counts/{strandedness}_merged_gene_{normalization}.txt"), strandedness = STRANDEDNESS, normalization = NORMALIZATIONS)
+        params:
+            samples = list(SAMPLENAMES),
+            strandedness = STRANDEDNESS,
+            normalizations = NORMALIZATIONS,
+            gene_length_mode = str(config.get("gene_length_mode", "union_exons"))
+        threads: 1
+        priority: 100
+        run:
+            shell("printf '\033[1;36mNormalizing gene counts (%s)...\\n\033[0m'" % "/".join(NORMALIZATIONS))
+
+            import pandas as pd
+
+            length_column = {"union_exons": "geneLength",
+                             "median_transcript": "medianTranscriptLength",
+                             "mean_transcript": "meanTranscriptLength"}[params.gene_length_mode]
+
+            annotation = pd.read_csv(str(input.gene_annotation), sep="\t", dtype={"geneID": str})
+            kilobases = annotation.set_index("geneID")[length_column].astype(float) / 1000
+
+            if (kilobases <= 0).any():
+                raise ValueError("%d genes have a null %s: they cannot be normalized by length." % (int((kilobases <= 0).sum()), length_column))
+
+            for strandedness, counts_file in zip(params.strandedness, list(input.merged_counts)):
+                table = pd.read_csv(counts_file, sep="\t", dtype={"geneID": str})
+                annotation_columns = [c for c in table.columns if c not in params.samples]
+                counts = table[params.samples].astype(float)
+                counts.index = table["geneID"]
+
+                # align the lengths on the genes of this table, in its own row order
+                length_kb = kilobases.reindex(counts.index)
+                if length_kb.isna().any():
+                    raise ValueError("%d genes of %s are missing from the gene annotation." % (int(length_kb.isna().sum()), os.path.basename(counts_file)))
+
+                library_size = counts.sum(axis=0)
+                empty_samples = list(library_size.index[library_size == 0])
+                if empty_samples:
+                    os.system("printf '\033[1;33m\\n!!! No counted read for: %s. Their normalized values are set to 0. !!!\\n\\n\033[0m'" % ", ".join(empty_samples))
+
+                reads_per_kilobase = counts.div(length_kb, axis=0)
+
+                normalized = {}
+                # TPM: length first, so that each column sums to exactly 1e6
+                normalized["TPM"] = reads_per_kilobase.div(reads_per_kilobase.sum(axis=0) / 1e6, axis=1)
+                # FPKM: library size first
+                normalized["FPKM"] = counts.div(library_size / 1e6, axis=1).div(length_kb, axis=0)
+
+                for normalization in params.normalizations:
+                    out = normalized[normalization].fillna(0.0).reset_index(drop=True)
+                    out = pd.concat([table[annotation_columns], out], axis=1)
+                    out.to_csv(os.path.join("04_gene_counts", "%s_merged_gene_%s.txt" % (strandedness, normalization)),
+                               sep="\t", index=False, float_format="%.6f")
 
 
 # ------------------------------------------------------------------------------

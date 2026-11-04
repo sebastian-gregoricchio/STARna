@@ -34,3 +34,8 @@ add_gene_symbol: True
 add_gene_biotype: True
 add_gene_length: True
 gene_length_mode: 'union_exons'   # 'union_exons' | 'median_transcript' | 'mean_transcript'
+
+
+### 4. Counts normalization
+compute_TPM: True
+compute_FPKM: False
