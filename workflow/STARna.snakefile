@@ -91,7 +91,9 @@ if not os.path.exists(os.path.join(config["genome_directory"], "transcriptInfo.t
             gtf = ancient(config["gtf"])
         output:
             transcriptInfo = os.path.join(config["genome_directory"], "transcriptInfo.tab"),
-            geneInfo = os.path.join(config["genome_directory"], "geneInfo.tab")
+            geneInfo = os.path.join(config["genome_directory"], "geneInfo.tab"),
+            exonGeTrInfo = os.path.join(config["genome_directory"], "exonGeTrInfo.tab"),
+            exonInfo = os.path.join(config["genome_directory"], "exonInfo.tab")
         params:
             genome_dir = config["genome_directory"],
             overhang = config["sjdbOverhang"],
@@ -315,7 +317,10 @@ rule multiQC_bam:
 # gene annotation (symbol/biotype) from the STAR index --------------------------------------------
 rule gene_annotation_from_index:
     input:
-        geneInfo = ancient(os.path.join(config["genome_directory"], "geneInfo.tab"))
+        geneInfo = ancient(os.path.join(config["genome_directory"], "geneInfo.tab")),
+        exonGeTrInfo = ancient(os.path.join(config["genome_directory"], "exonGeTrInfo.tab")),
+        transcriptInfo = ancient(os.path.join(config["genome_directory"], "transcriptInfo.tab")),
+        exonInfo = ancient(os.path.join(config["genome_directory"], "exonInfo.tab"))
     output:
         gene_annotation = os.path.join("04_gene_counts/gene_annotation.txt")
     threads: 1
@@ -350,6 +355,51 @@ rule gene_annotation_from_index:
         if n_declared != annotation.shape[0]:
             raise ValueError("geneInfo.tab declares %d genes but %d rows were read: the STAR index looks truncated." % (n_declared, annotation.shape[0]))
 
+        # ---- gene lengths ----------------------------------------------------------------
+        # Gene index in exonGeTrInfo.tab / transcriptInfo.tab is the row order of geneInfo.tab
+        import numpy as np
+
+        # 1) union-exon length: collapse the exons of each gene and sum the merged blocks.
+        #    exonGeTrInfo.tab holds one row per exon-transcript pair, so isoforms overlap heavily.
+        exons = pd.read_csv(str(input.exonGeTrInfo), sep="\t", skiprows=1, header=None,
+                            usecols=[0, 1, 3], names=["start", "end", "gene_index"],
+                            dtype=np.int64)
+        exons = exons.sort_values(["gene_index", "start"], kind="mergesort").reset_index(drop=True)
+
+        running_max_end = exons.groupby("gene_index", sort=False)["end"].cummax()
+        first_of_gene = ~exons["gene_index"].duplicated()
+        # a new block starts when this exon does not overlap anything merged so far
+        new_block = first_of_gene | (exons["start"] > running_max_end.shift(1))
+        exons["block"] = new_block.cumsum()
+
+        blocks = exons.groupby("block", sort=False).agg(gene_index=("gene_index", "first"),
+                                                        start=("start", "min"),
+                                                        end=("end", "max"))
+        blocks["length"] = blocks["end"] - blocks["start"] + 1
+        union_length = blocks.groupby("gene_index")["length"].sum()
+
+        # 2) per-transcript lengths, to summarize them per gene
+        transcripts = pd.read_csv(str(input.transcriptInfo), sep="\t", skiprows=1, header=None,
+                                  usecols=[5, 6, 7], names=["n_exons", "exon_index", "gene_index"],
+                                  dtype=np.int64)
+        tr_exons = pd.read_csv(str(input.exonInfo), sep="\t", skiprows=1, header=None,
+                               usecols=[0, 1], names=["start", "end"], dtype=np.int64)
+
+        exon_lengths = (tr_exons["end"] - tr_exons["start"] + 1).to_numpy()
+        prefix = np.concatenate(([0], np.cumsum(exon_lengths)))
+        start_idx = transcripts["exon_index"].to_numpy()
+        transcripts["length"] = prefix[start_idx + transcripts["n_exons"].to_numpy()] - prefix[start_idx]
+
+        per_gene = transcripts.groupby("gene_index")["length"].agg(["median", "mean", "size"])
+
+        annotation["geneLength"] = annotation.index.map(union_length).astype("Int64")
+        annotation["medianTranscriptLength"] = annotation.index.map(per_gene["median"]).round().astype("Int64")
+        annotation["meanTranscriptLength"] = annotation.index.map(per_gene["mean"]).round().astype("Int64")
+        annotation["nTranscripts"] = annotation.index.map(per_gene["size"]).astype("Int64")
+
+        if annotation["geneLength"].isna().any():
+            raise ValueError("%d genes got no exon in exonGeTrInfo.tab: the STAR index looks inconsistent." % int(annotation["geneLength"].isna().sum()))
+
         os.makedirs(os.path.dirname(str(output.gene_annotation)), exist_ok=True)
         annotation.to_csv(str(output.gene_annotation), sep="\t", index=False)
 
@@ -366,7 +416,9 @@ rule merge_counts:
     params:
         colnames = ['geneID'] + list(SAMPLENAMES),
         add_gene_symbol = eval(str(config.get("add_gene_symbol", True))),
-        add_gene_biotype = eval(str(config.get("add_gene_biotype", True)))
+        add_gene_biotype = eval(str(config.get("add_gene_biotype", True))),
+        add_gene_length = eval(str(config.get("add_gene_length", True))),
+        gene_length_mode = str(config.get("gene_length_mode", "union_exons"))
     threads:
         workflow.cores
     priority: 100
@@ -399,8 +451,15 @@ rule merge_counts:
         # Gene annotation read from the STAR index (geneID / geneSymbol / geneBiotype)
         annotation = pd.read_csv(str(input.gene_annotation), sep="\t", dtype=str, na_filter=False)
 
+        length_column = {"union_exons": "geneLength",
+                         "median_transcript": "medianTranscriptLength",
+                         "mean_transcript": "meanTranscriptLength"}
+        if params.gene_length_mode not in length_column:
+            raise ValueError("gene_length_mode must be one of %s, got '%s'." % (sorted(length_column), params.gene_length_mode))
+
         annotation_columns = (['geneSymbol'] if params.add_gene_symbol else []) + \
-                             (['geneBiotype'] if params.add_gene_biotype else [])
+                             (['geneBiotype'] if params.add_gene_biotype else []) + \
+                             ([length_column[params.gene_length_mode]] if params.add_gene_length else [])
 
         def add_annotation(df):
             if not annotation_columns:
@@ -408,7 +467,8 @@ rule merge_counts:
             count_columns = [c for c in df.columns if c != "geneID"]
             out = pd.merge(df, annotation[["geneID"] + annotation_columns], on="geneID", how="left")
             for c in annotation_columns:
-                out[c] = out[c].fillna("")
+                if out[c].dtype == object:
+                    out[c] = out[c].fillna("")
             if "geneSymbol" in annotation_columns:
                 # genes absent from the annotation (should not happen with a matching index)
                 missing = out["geneSymbol"] == ""
